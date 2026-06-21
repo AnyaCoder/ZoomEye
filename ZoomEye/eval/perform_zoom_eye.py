@@ -6,10 +6,12 @@ from PIL import Image
 import argparse
 import json
 import warnings
+from typing import Optional, Tuple
 warnings.filterwarnings("ignore")
 import torch
 from tqdm import tqdm
 from ZoomEye.zoom_eye import get_zoom_eye_response, get_direct_response
+from ZoomEye.evidence_memory import EvidenceMemoryConfig, LangSAMConfig
 from ZoomEye.zoom_model import ZoomModelGlobalLocal, ZoomModelLocal
 from ZoomEye.zoom_model_internvl import ZoomModelInternvl
 from ZoomEye.zoom_model_qwenvl import ZoomModelQwenVL
@@ -26,6 +28,32 @@ def get_basename(path):
 
 def pop_limit_func(max_depth):
     return max_depth * 3
+
+def parse_langsam_endpoints(raw_endpoints: str) -> Tuple[str, ...]:
+    endpoints = tuple(endpoint.strip() for endpoint in raw_endpoints.split(",") if endpoint.strip())
+    if len(endpoints) == 0:
+        raise ValueError(f"No LangSAM endpoints parsed from: {raw_endpoints}")
+    return endpoints
+
+def build_evidence_memory_config(args: argparse.Namespace) -> Optional[EvidenceMemoryConfig]:
+    if not args.evidence_memory:
+        return None
+    if not args.model_path.startswith("remote"):
+        raise ValueError(
+            "Evidence memory currently requires the remote Qwen backend: "
+            f"model_path={args.model_path}"
+        )
+    return EvidenceMemoryConfig(
+        langsam=LangSAMConfig(
+            endpoints=parse_langsam_endpoints(args.langsam_endpoints),
+            timeout=args.langsam_timeout,
+            max_retries=args.langsam_max_retries,
+        ),
+        top_k_per_phrase=args.evidence_top_k_per_phrase,
+        context_pixels=args.evidence_context_pixels,
+        context_max_scale=args.evidence_context_max_scale,
+        montage_max_side=args.evidence_montage_max_side,
+    )
 
 def build_zoom_model(args):
     model_path = args.model_path
@@ -102,6 +130,14 @@ if __name__ == "__main__":
     parser.add_argument("--openai-timeout", type=float, default=120.0)
     parser.add_argument("--openai-max-retries", type=int, default=3)
     parser.add_argument("--remote-input-size", type=int, default=448)
+    parser.add_argument("--evidence-memory", action="store_true")
+    parser.add_argument("--langsam-endpoints", type=str, default="http://127.0.0.1:8008/predict,http://127.0.0.1:8007/predict")
+    parser.add_argument("--langsam-timeout", type=float, default=60.0)
+    parser.add_argument("--langsam-max-retries", type=int, default=2)
+    parser.add_argument("--evidence-top-k-per-phrase", type=int, default=1)
+    parser.add_argument("--evidence-context-pixels", type=int, default=96)
+    parser.add_argument("--evidence-context-max-scale", type=float, default=1.8)
+    parser.add_argument("--evidence-montage-max-side", type=int, default=1344)
     parser.add_argument("--annotation_path", type=str, default="/training/shz/project/ZoomEye/zoom_eye_data")
     parser.add_argument("--benchmark",  type=str, choices=["vstar", "hr-bench_4k", "hr-bench_8k", "mme-realworld"], default="vstar")
     parser.add_argument("--direct-answer", action="store_true")
@@ -125,6 +161,7 @@ if __name__ == "__main__":
             os.makedirs(answers_dir, exist_ok=True)
 
     zoom_model, search_kwargs = build_zoom_model(args)
+    evidence_memory_config = build_evidence_memory_config(args)
     
     print(search_kwargs)
 
@@ -143,6 +180,7 @@ if __name__ == "__main__":
                 decomposed_question_template=decomposed_question_template,
                 image_folder=os.path.join(annoataion_path, f"{benchmark}"),
                 split_num=split_num,
+                evidence_memory_config=evidence_memory_config,
                 **search_kwargs,
             )
         else:

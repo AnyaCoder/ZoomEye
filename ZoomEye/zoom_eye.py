@@ -4,7 +4,12 @@ from ZoomEye.zoom_model_qwenvl import BOX_COLOR as BOX_COLOR_QWENVL
 from ZoomEye.zoom_model import BOX_COLOR as BOX_COLOR_LLAVA
 from ZoomEye.tree import ImageTree, Node, ZoomState
 from ZoomEye.utils import include_pronouns
-from typing import Union, Callable, List, Tuple
+from ZoomEye.evidence_memory import (
+    EvidenceMemoryConfig,
+    build_evidence_memory,
+    build_evidence_memory_question,
+)
+from typing import Union, Callable, List, Optional, Tuple
 from PIL import Image
 from copy import deepcopy
 import os
@@ -21,7 +26,8 @@ def get_zoom_eye_response(
         threshold_descrease,
         split_num=4,
         image_folder: str = None,
-        mode="eval"
+        mode="eval",
+        evidence_memory_config: Optional[EvidenceMemoryConfig] = None,
     ):
     input_image = annotation['input_image']
     if image_folder is not None:
@@ -33,6 +39,7 @@ def get_zoom_eye_response(
     targets = [t for t in targets if not include_pronouns(t)]
     
     searched_nodes = []
+    searched_records: List[Tuple[str, Node]] = []
     image_pil = Image.open(input_image).convert('RGB')
     image_tree = ImageTree(
         image_path=input_image,
@@ -86,10 +93,12 @@ def get_zoom_eye_response(
             )
             if len(candidates) > 0:
                 candidates.sort(key=lambda x: x.depth, reverse=True)
-                searched_nodes.append(candidates[0])
+                selected_candidate = candidates[0]
+                searched_nodes.append(selected_candidate)
+                searched_records.append((target, selected_candidate))
                 if mode == "debug":
-                    zoom_model.save_crop(image_pil, candidates[0], f"demo/{target}.png")
-                    print("confidence:", candidates[0].answering_confidence)
+                    zoom_model.save_crop(image_pil, selected_candidate, f"demo/{target}.png")
+                    print("confidence:", selected_candidate.answering_confidence)
                     print("num_pop:", num_pop)
                     print("num_zoom_in:", num_zoom_in)
                     print("num_zoom_out:", num_zoom_out)
@@ -111,6 +120,7 @@ def get_zoom_eye_response(
             )
             if len(candidates) > 0:
                 searched_nodes.extend(candidates)
+                searched_records.extend([(target, candidate) for candidate in candidates])
                 if mode == "debug":
                     for i, candidate in enumerate(candidates):
                         zoom_model.save_crop(image_pil, candidate, f"demo/{target}_i.png")
@@ -118,6 +128,30 @@ def get_zoom_eye_response(
 
     annotation['searched_bbox'] = [node.state.bbox for node in searched_nodes]
     answer_type = annotation.get('answer_type', 'free_form')
+    if evidence_memory_config is not None:
+        evidence_result = build_evidence_memory(
+            zoom_model=zoom_model,
+            image_pil=image_pil,
+            proposal_records=searched_records,
+            config=evidence_memory_config,
+        )
+        annotation['evidence_memory'] = evidence_result.summary
+        evidence_question = build_evidence_memory_question(question)
+        if answer_type == "logits_match":
+            return zoom_model.multiple_choices_inference_on_image(evidence_result.image, evidence_question, options)
+        if answer_type == "free_form":
+            return zoom_model.free_form_using_image(evidence_result.image, evidence_question)
+        if answer_type == "option_list":
+            answers = []
+            for option_str in options:
+                question_input = format_question(evidence_question, option_str)
+                answers.append(zoom_model.free_form_using_image(evidence_result.image, question_input))
+            return answers
+        if answer_type == "Multiple Choice":
+            question_input = format_question_multichoice(evidence_question, options)
+            return zoom_model.free_form_using_image(evidence_result.image, question_input)
+        raise NotImplementedError
+
     # For vstar
     if answer_type == "logits_match":
         option_choose = zoom_model.multiple_choices_inference(image_pil, question, options, searched_nodes)

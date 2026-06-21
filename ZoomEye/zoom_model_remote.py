@@ -157,6 +157,33 @@ class RemoteQwenVLZoomModel:
         ]
         return int(np.argmin(losses))
 
+    def multiple_choices_inference_on_image(self, image_pil: Image.Image, question: str, options: List[str]) -> int:
+        losses = [
+            self._option_negative_log_likelihood(image_list=[image_pil], question=question, option=option)
+            for option in options
+        ]
+        return int(np.argmin(losses))
+
+    def free_form_using_image(self, image_pil: Image.Image, question: str) -> str:
+        response = self._post_chat(
+            messages=[{"role": "user", "content": self._content_from_images_and_text([image_pil], question)}],
+            max_tokens=256,
+            logprobs=False,
+        )
+        return self._response_text(response)
+
+    def score_yes_no_image(self, image_pil: Image.Image, prompt: str) -> Dict[str, float | str]:
+        response = self._post_chat(
+            messages=[
+                {"role": "system", "content": "You are a binary visual verifier. You only output Yes or No."},
+                {"role": "user", "content": self._content_from_images_and_text([image_pil], prompt)},
+            ],
+            max_tokens=1,
+            logprobs=True,
+            logit_bias={self.index_yes: 100, self.index_no: 100},
+        )
+        return self._yes_no_distribution(response)
+
     def process_nodes_to_image_list(self, nodes: List[Node], image_pil: Image.Image) -> List[Image.Image]:
         square_image, left, top = expand2square(image_pil, self.background_color)
         if self._is_root_only(nodes):
@@ -272,12 +299,24 @@ class RemoteQwenVLZoomModel:
         return f"data:image/jpeg;base64,{encoded}"
 
     def _yes_no_confidence(self, response: Dict[str, Any]) -> float:
+        distribution = self._yes_no_distribution(response)
+        yes_probability = float(distribution["yes_probability"])
+        return 2 * (yes_probability - 0.5)
+
+    def _yes_no_distribution(self, response: Dict[str, Any]) -> Dict[str, float | str]:
         top_logprobs = self._first_token_top_logprobs(response)
         yes_logprob = self._find_token_logprob(top_logprobs, {"yes", " yes"})
         no_logprob = self._find_token_logprob(top_logprobs, {"no", " no"})
         if yes_logprob is not None and no_logprob is not None:
             yes_probability = self._softmax_first(yes_logprob, no_logprob)
-            return 2 * (yes_probability - 0.5)
+            no_probability = 1.0 - yes_probability
+            return {
+                "decision": "yes" if yes_probability >= no_probability else "no",
+                "yes_probability": yes_probability,
+                "no_probability": no_probability,
+                "yes_logprob": yes_logprob,
+                "no_logprob": no_logprob,
+            }
         raise ValueError(f"Could not compute yes/no confidence from logprobs: {response}")
 
     def _first_token_top_logprobs(self, response: Dict[str, Any]) -> List[Dict[str, Any]]:

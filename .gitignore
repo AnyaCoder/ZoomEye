@@ -169,3 +169,11 @@ cython_debug/
 
 # Answer files
 answers/
+ZoomEye/eval/answers/
+
+# Local datasets and papers
+data/
+papers/
+
+# Editor settings
+.vscode/

@@ -1,0 +1,716 @@
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from io import BytesIO
+import json
+import math
+import time
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+
+from PIL import Image
+import requests
+
+from ZoomEye.tree import Node
+
+
+BoxXYWH = Tuple[int, int, int, int]
+BoxXYXY = Tuple[int, int, int, int]
+RefinementKind = Literal["langsam_top1", "observation_fallback"]
+
+
+@dataclass(frozen=True)
+class LangSAMConfig:
+    endpoints: Tuple[str, ...]
+    timeout: float
+    max_retries: int
+
+
+@dataclass(frozen=True)
+class EvidenceMemoryConfig:
+    langsam: LangSAMConfig
+    top_k_per_phrase: int
+    context_pixels: int
+    context_max_scale: float
+    montage_max_side: int
+
+
+@dataclass(frozen=True)
+class EvidenceProposal:
+    phrase: str
+    source_node_index: int
+    node: Node
+    source_bbox_xywh: BoxXYWH
+    observation_bbox_xyxy: BoxXYXY
+
+
+@dataclass(frozen=True)
+class LangSAMTop1:
+    local_bbox_xyxy: BoxXYXY
+    score: Optional[float]
+    endpoint: str
+    box_count: int
+    selected_index: int
+
+
+@dataclass(frozen=True)
+class EvidenceCandidate:
+    phrase: str
+    source_backend: str
+    source_node_index: int
+    source_bbox_xywh: BoxXYWH
+    observation_bbox_xyxy: BoxXYXY
+    evidence_bbox_xyxy: BoxXYXY
+    vlm_decision: Literal["yes"]
+    vlm_yes_probability: float
+    vlm_no_probability: float
+    vlm_yes_logprob: float
+    vlm_no_logprob: float
+    refinement: RefinementKind
+    langsam_score: Optional[float]
+    combined_score: float
+
+
+@dataclass(frozen=True)
+class EvidenceMemoryResult:
+    image: Image.Image
+    selected_candidates: Tuple[EvidenceCandidate, ...]
+    summary: Dict[str, Any]
+
+
+def build_evidence_memory(
+    zoom_model: Any,
+    image_pil: Image.Image,
+    proposal_records: Sequence[Tuple[str, Node]],
+    config: EvidenceMemoryConfig,
+) -> EvidenceMemoryResult:
+    validate_evidence_memory_config(config)
+    proposals = build_evidence_proposals(zoom_model, image_pil, proposal_records)
+    if len(proposals) == 0:
+        raise ValueError("Evidence memory requires at least one ZoomEye proposal window.")
+
+    accepted_candidates: List[EvidenceCandidate] = []
+    rejected_count = 0
+    fallback_count = 0
+    langsam_refined_count = 0
+
+    for proposal in proposals:
+        candidate = judge_and_refine_proposal(zoom_model, image_pil, proposal, config)
+        if candidate is None:
+            rejected_count += 1
+            continue
+        accepted_candidates.append(candidate)
+        if candidate.refinement == "observation_fallback":
+            fallback_count += 1
+        if candidate.refinement == "langsam_top1":
+            langsam_refined_count += 1
+
+    selected_candidates = select_top_k_candidates(accepted_candidates, config.top_k_per_phrase)
+    if len(selected_candidates) == 0:
+        raise ValueError(
+            "Evidence memory retained no VLM-positive candidates: "
+            f"proposal_count={len(proposals)}, rejected_count={rejected_count}"
+        )
+
+    montage_image, montage_summary = build_relation_preserving_montage(
+        image_pil,
+        selected_candidates,
+        config.montage_max_side,
+    )
+    summary: Dict[str, Any] = {
+        "proposal_count": len(proposals),
+        "accepted_count": len(accepted_candidates),
+        "selected_count": len(selected_candidates),
+        "rejected_count": rejected_count,
+        "langsam_refined_count": langsam_refined_count,
+        "observation_fallback_count": fallback_count,
+        "top_k_per_phrase": config.top_k_per_phrase,
+        "target_phrases": deduplicate_phrases([proposal.phrase for proposal in proposals]),
+        "selected_candidates": [evidence_candidate_to_dict(candidate) for candidate in selected_candidates],
+        "montage": montage_summary,
+    }
+    return EvidenceMemoryResult(
+        image=montage_image,
+        selected_candidates=tuple(selected_candidates),
+        summary=summary,
+    )
+
+
+def validate_evidence_memory_config(config: EvidenceMemoryConfig) -> None:
+    if len(config.langsam.endpoints) == 0:
+        raise ValueError("Evidence memory requires at least one LangSAM endpoint.")
+    if config.langsam.timeout <= 0:
+        raise ValueError(f"LangSAM timeout must be positive, got {config.langsam.timeout}.")
+    if config.langsam.max_retries < 1:
+        raise ValueError(f"LangSAM max_retries must be >= 1, got {config.langsam.max_retries}.")
+    if config.top_k_per_phrase < 1:
+        raise ValueError(f"top_k_per_phrase must be >= 1, got {config.top_k_per_phrase}.")
+    if config.context_pixels < 0:
+        raise ValueError(f"context_pixels must be >= 0, got {config.context_pixels}.")
+    if config.context_max_scale < 1.0:
+        raise ValueError(f"context_max_scale must be >= 1.0, got {config.context_max_scale}.")
+    if config.montage_max_side < 1:
+        raise ValueError(f"montage_max_side must be >= 1, got {config.montage_max_side}.")
+
+
+def build_evidence_proposals(
+    zoom_model: Any,
+    image_pil: Image.Image,
+    proposal_records: Sequence[Tuple[str, Node]],
+) -> List[EvidenceProposal]:
+    proposals: List[EvidenceProposal] = []
+    for source_node_index, record in enumerate(proposal_records):
+        phrase, node = record
+        clean_phrase = phrase.strip()
+        if clean_phrase == "":
+            raise ValueError(f"Evidence proposal phrase is empty at index {source_node_index}.")
+        source_bbox = node_bbox_xywh(node, f"proposal_records[{source_node_index}]")
+        observation_bbox = node_observation_bbox_xyxy(
+            zoom_model,
+            node,
+            image_pil,
+            f"proposal_records[{source_node_index}]",
+        )
+        proposals.append(
+            EvidenceProposal(
+                phrase=clean_phrase,
+                source_node_index=source_node_index,
+                node=node,
+                source_bbox_xywh=source_bbox,
+                observation_bbox_xyxy=observation_bbox,
+            )
+        )
+    return proposals
+
+
+def judge_and_refine_proposal(
+    zoom_model: Any,
+    image_pil: Image.Image,
+    proposal: EvidenceProposal,
+    config: EvidenceMemoryConfig,
+) -> Optional[EvidenceCandidate]:
+    score_method = getattr(zoom_model, "score_yes_no_image", None)
+    if score_method is None:
+        raise TypeError(
+            "Evidence memory requires zoom_model.score_yes_no_image(image_pil, prompt). "
+            f"Got model type: {type(zoom_model).__name__}"
+        )
+
+    observation_crop = crop_xyxy(image_pil, proposal.observation_bbox_xyxy)
+    containment_prompt = build_containment_prompt(proposal.phrase)
+    distribution = score_method(observation_crop, containment_prompt)
+    decision = str(distribution["decision"]).strip().lower()
+    if decision == "no":
+        return None
+    if decision != "yes":
+        raise ValueError(
+            "Containment decision must be yes or no: "
+            f"phrase={proposal.phrase}, decision={distribution.get('decision')}, distribution={distribution}"
+        )
+
+    langsam_top1 = request_langsam_top1(observation_crop, proposal.phrase, config.langsam)
+    if langsam_top1 is None:
+        return build_evidence_candidate(
+            proposal,
+            proposal.observation_bbox_xyxy,
+            "observation_fallback",
+            None,
+            distribution,
+        )
+
+    global_langsam_box = translate_local_box_to_global(
+        langsam_top1.local_bbox_xyxy,
+        proposal.observation_bbox_xyxy,
+        image_pil.size,
+        "langsam_top1.global_bbox",
+    )
+    evidence_box = expand_box_context(
+        global_langsam_box,
+        image_pil.size,
+        config.context_pixels,
+        config.context_max_scale,
+        "langsam_top1.context_bbox",
+    )
+    return build_evidence_candidate(
+        proposal,
+        evidence_box,
+        "langsam_top1",
+        langsam_top1.score,
+        distribution,
+    )
+
+
+def build_evidence_candidate(
+    proposal: EvidenceProposal,
+    evidence_bbox_xyxy: BoxXYXY,
+    refinement: RefinementKind,
+    langsam_score: Optional[float],
+    distribution: Dict[str, Any],
+) -> EvidenceCandidate:
+    yes_probability = float(distribution["yes_probability"])
+    no_probability = float(distribution["no_probability"])
+    combined_score = compute_combined_score(yes_probability, langsam_score)
+    return EvidenceCandidate(
+        phrase=proposal.phrase,
+        source_backend="zoomeye",
+        source_node_index=proposal.source_node_index,
+        source_bbox_xywh=proposal.source_bbox_xywh,
+        observation_bbox_xyxy=proposal.observation_bbox_xyxy,
+        evidence_bbox_xyxy=evidence_bbox_xyxy,
+        vlm_decision="yes",
+        vlm_yes_probability=yes_probability,
+        vlm_no_probability=no_probability,
+        vlm_yes_logprob=float(distribution["yes_logprob"]),
+        vlm_no_logprob=float(distribution["no_logprob"]),
+        refinement=refinement,
+        langsam_score=langsam_score,
+        combined_score=combined_score,
+    )
+
+
+def compute_combined_score(yes_probability: float, langsam_score: Optional[float]) -> float:
+    bounded_yes_probability = min(max(yes_probability, 0.0), 1.0)
+    proposal_score = 0.5 if langsam_score is None else min(max(langsam_score, 0.0), 1.0)
+    return 0.5 * bounded_yes_probability + 0.5 * proposal_score
+
+
+def build_containment_prompt(phrase: str) -> str:
+    clean_phrase = phrase.strip()
+    if clean_phrase == "":
+        raise ValueError("Containment phrase must not be empty.")
+    return (
+        f'Does this image contain "{clean_phrase}"?\n'
+        "Answer Yes if the target is visible in this crop. "
+        "Answer No only if it is clearly absent.\n"
+        "You must answer with exactly one word: Yes or No."
+    )
+
+
+def request_langsam_top1(
+    image_pil: Image.Image,
+    phrase: str,
+    config: LangSAMConfig,
+) -> Optional[LangSAMTop1]:
+    clean_phrase = phrase.strip()
+    if clean_phrase == "":
+        raise ValueError("LangSAM phrase must not be empty.")
+    image_b64 = image_to_base64(image_pil)
+    last_error: Optional[BaseException] = None
+    attempted_endpoints: List[str] = []
+    request_started_at = time.perf_counter()
+    for attempt_index in range(config.max_retries):
+        endpoint = config.endpoints[attempt_index % len(config.endpoints)]
+        attempted_endpoints.append(endpoint)
+        try:
+            response_json = post_langsam_request(endpoint, image_b64, clean_phrase, config.timeout)
+            return parse_langsam_top1_response(response_json, endpoint, clean_phrase, image_pil.size)
+        except (requests.RequestException, RuntimeError, ValueError, json.JSONDecodeError) as error:
+            last_error = error
+            print(
+                "LangSAM request retry",
+                {
+                    "attempt": attempt_index + 1,
+                    "max_retries": config.max_retries,
+                    "endpoint": endpoint,
+                    "phrase": clean_phrase,
+                    "elapsed_seconds": time.perf_counter() - request_started_at,
+                    "error_type": type(error).__name__,
+                    "error": str(error),
+                },
+            )
+    raise RuntimeError(
+        "LangSAM request failed after retries: "
+        f"phrase={clean_phrase}, endpoints={attempted_endpoints}, "
+        f"timeout={config.timeout}, max_retries={config.max_retries}, last_error={last_error!r}"
+    )
+
+
+def post_langsam_request(endpoint: str, image_b64: str, phrase: str, timeout: float) -> Dict[str, Any]:
+    response = requests.post(
+        endpoint,
+        json={"image": image_b64, "text": phrase},
+        timeout=timeout,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            "LangSAM request failed: "
+            f"endpoint={endpoint}, phrase={phrase}, status={response.status_code}, body={response.text[:1000]}"
+        )
+    response_json = response.json()
+    if not isinstance(response_json, dict):
+        raise ValueError(f"LangSAM response must be a JSON object, got {type(response_json)}.")
+    return response_json
+
+
+def parse_langsam_top1_response(
+    response_json: Dict[str, Any],
+    endpoint: str,
+    phrase: str,
+    crop_size: Tuple[int, int],
+) -> Optional[LangSAMTop1]:
+    raw_boxes = response_json.get("boxes")
+    if not isinstance(raw_boxes, list):
+        raise ValueError(
+            "LangSAM response has invalid boxes field: "
+            f"endpoint={endpoint}, phrase={phrase}, boxes_type={type(raw_boxes)}"
+        )
+    if len(raw_boxes) == 0:
+        return None
+
+    scores = parse_langsam_scores(response_json.get("scores"), len(raw_boxes), endpoint, phrase)
+    selected_index = select_langsam_box_index(scores, len(raw_boxes))
+    local_box = parse_local_box(raw_boxes[selected_index], crop_size, f"langsam.boxes[{selected_index}]")
+    selected_score = scores[selected_index] if scores is not None else None
+    return LangSAMTop1(
+        local_bbox_xyxy=local_box,
+        score=selected_score,
+        endpoint=endpoint,
+        box_count=len(raw_boxes),
+        selected_index=selected_index,
+    )
+
+
+def parse_langsam_scores(
+    raw_scores: Any,
+    box_count: int,
+    endpoint: str,
+    phrase: str,
+) -> Optional[List[float]]:
+    if raw_scores is None:
+        return None
+    if not isinstance(raw_scores, list):
+        raise ValueError(
+            "LangSAM response scores must be a list when present: "
+            f"endpoint={endpoint}, phrase={phrase}, scores_type={type(raw_scores)}"
+        )
+    if len(raw_scores) != box_count:
+        raise ValueError(
+            "LangSAM scores length must match boxes length: "
+            f"endpoint={endpoint}, phrase={phrase}, scores={len(raw_scores)}, boxes={box_count}"
+        )
+    return [float(score) for score in raw_scores]
+
+
+def select_langsam_box_index(scores: Optional[Sequence[float]], box_count: int) -> int:
+    if box_count < 1:
+        raise ValueError(f"box_count must be >= 1, got {box_count}.")
+    if scores is None:
+        return 0
+    return max(range(box_count), key=lambda index: float(scores[index]))
+
+
+def parse_local_box(raw_box: Any, crop_size: Tuple[int, int], field_name: str) -> BoxXYXY:
+    if not isinstance(raw_box, list) or len(raw_box) != 4:
+        raise ValueError(f"{field_name} must be a list of 4 values, got {raw_box}.")
+    crop_width, crop_height = crop_size
+    left = int(math.floor(float(raw_box[0])))
+    top = int(math.floor(float(raw_box[1])))
+    right = int(math.ceil(float(raw_box[2])))
+    bottom = int(math.ceil(float(raw_box[3])))
+    return clamp_box_xyxy((left, top, right, bottom), crop_width, crop_height, field_name)
+
+
+def node_bbox_xywh(node: Node, field_name: str) -> BoxXYWH:
+    if node.state is None:
+        raise ValueError(f"{field_name} node has no state.")
+    raw_bbox = node.state.bbox
+    if len(raw_bbox) != 4:
+        raise ValueError(f"{field_name} node bbox must have 4 values, got {raw_bbox}.")
+    left = int(raw_bbox[0])
+    top = int(raw_bbox[1])
+    width = int(raw_bbox[2])
+    height = int(raw_bbox[3])
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{field_name} node bbox has non-positive size: {raw_bbox}.")
+    return (left, top, width, height)
+
+
+def node_observation_bbox_xyxy(
+    zoom_model: Any,
+    node: Node,
+    image_pil: Image.Image,
+    field_name: str,
+) -> BoxXYXY:
+    get_patch = getattr(zoom_model, "get_patch", None)
+    if get_patch is None:
+        raise TypeError(f"{field_name} zoom_model has no get_patch method: {type(zoom_model).__name__}.")
+    if node.state is None:
+        raise ValueError(f"{field_name} node has no state.")
+    raw_box = get_patch(
+        node.state.bbox,
+        image_pil.width,
+        image_pil.height,
+        patch_size=zoom_model.input_size[0],
+        patch_scale=zoom_model.patch_scale,
+    )
+    if len(raw_box) != 4:
+        raise ValueError(f"{field_name} get_patch returned invalid bbox: {raw_box}.")
+    return clamp_box_xyxy(
+        (int(raw_box[0]), int(raw_box[1]), int(raw_box[2]), int(raw_box[3])),
+        image_pil.width,
+        image_pil.height,
+        f"{field_name}.observation_bbox",
+    )
+
+
+def clamp_box_xyxy(box: BoxXYXY, image_width: int, image_height: int, field_name: str) -> BoxXYXY:
+    left = max(0, min(image_width, int(box[0])))
+    top = max(0, min(image_height, int(box[1])))
+    right = max(0, min(image_width, int(box[2])))
+    bottom = max(0, min(image_height, int(box[3])))
+    if left >= right or top >= bottom:
+        raise ValueError(
+            f"{field_name} is empty after clamping: "
+            f"box={box}, clamped={(left, top, right, bottom)}, image_size={(image_width, image_height)}"
+        )
+    return (left, top, right, bottom)
+
+
+def translate_local_box_to_global(
+    local_box: BoxXYXY,
+    parent_box: BoxXYXY,
+    image_size: Tuple[int, int],
+    field_name: str,
+) -> BoxXYXY:
+    image_width, image_height = image_size
+    global_box = (
+        parent_box[0] + local_box[0],
+        parent_box[1] + local_box[1],
+        parent_box[0] + local_box[2],
+        parent_box[1] + local_box[3],
+    )
+    return clamp_box_xyxy(global_box, image_width, image_height, field_name)
+
+
+def expand_box_context(
+    box: BoxXYXY,
+    image_size: Tuple[int, int],
+    context_pixels: int,
+    context_max_scale: float,
+    field_name: str,
+) -> BoxXYXY:
+    image_width, image_height = image_size
+    width = box[2] - box[0]
+    height = box[3] - box[1]
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{field_name} source box has non-positive size: {box}.")
+    target_width = max(width, int(round(min(width + context_pixels, width * context_max_scale))))
+    target_height = max(height, int(round(min(height + context_pixels, height * context_max_scale))))
+    center_x = (box[0] + box[2]) / 2.0
+    center_y = (box[1] + box[3]) / 2.0
+    left = int(round(center_x - target_width / 2.0))
+    top = int(round(center_y - target_height / 2.0))
+    right = left + target_width
+    bottom = top + target_height
+    if left < 0:
+        right -= left
+        left = 0
+    if top < 0:
+        bottom -= top
+        top = 0
+    if right > image_width:
+        left -= right - image_width
+        right = image_width
+    if bottom > image_height:
+        top -= bottom - image_height
+        bottom = image_height
+    return clamp_box_xyxy((left, top, right, bottom), image_width, image_height, field_name)
+
+
+def select_top_k_candidates(
+    candidates: Sequence[EvidenceCandidate],
+    top_k_per_phrase: int,
+) -> List[EvidenceCandidate]:
+    phrase_order = deduplicate_phrases([candidate.phrase for candidate in candidates])
+    selected_candidates: List[EvidenceCandidate] = []
+    for phrase in phrase_order:
+        phrase_candidates = [candidate for candidate in candidates if candidate.phrase.casefold() == phrase.casefold()]
+        ranked_candidates = sorted(
+            phrase_candidates,
+            key=lambda candidate: (
+                candidate.combined_score,
+                candidate.vlm_yes_probability,
+                candidate.langsam_score if candidate.langsam_score is not None else 0.0,
+                -candidate.source_node_index,
+            ),
+            reverse=True,
+        )
+        selected_candidates.extend(ranked_candidates[:top_k_per_phrase])
+    return selected_candidates
+
+
+def build_relation_preserving_montage(
+    image_pil: Image.Image,
+    candidates: Sequence[EvidenceCandidate],
+    montage_max_side: int,
+) -> Tuple[Image.Image, Dict[str, Any]]:
+    boxes = [candidate.evidence_bbox_xyxy for candidate in candidates]
+    if len(boxes) == 0:
+        raise ValueError("Cannot build evidence montage without boxes.")
+
+    x_map = build_axis_compression_map([(box[0], box[2]) for box in boxes], "evidence_montage.x")
+    y_map = build_axis_compression_map([(box[1], box[3]) for box in boxes], "evidence_montage.y")
+    canvas_width = compressed_axis_length(x_map, "evidence_montage.x")
+    canvas_height = compressed_axis_length(y_map, "evidence_montage.y")
+    canvas = Image.new("RGB", (canvas_width, canvas_height), "white")
+    transformed_boxes: List[BoxXYXY] = []
+
+    for box in boxes:
+        transformed_box = transform_box_xyxy(box, x_map, y_map, "evidence_montage.box")
+        transformed_boxes.append(transformed_box)
+        crop = crop_xyxy(image_pil, box).convert("RGB")
+        canvas.paste(crop, (transformed_box[0], transformed_box[1]))
+
+    output_image, resize_summary = resize_montage_if_needed(canvas, transformed_boxes, montage_max_side)
+    summary: Dict[str, Any] = {
+        "method": "axis_interval_gap_compression",
+        "candidate_count": len(candidates),
+        "original_bboxes": [list(box) for box in boxes],
+        "compressed_bboxes": [list(box) for box in transformed_boxes],
+        "compressed_canvas_size": [canvas_width, canvas_height],
+        "output_canvas_size": [output_image.width, output_image.height],
+        "resize": resize_summary,
+    }
+    return output_image, summary
+
+
+def build_axis_compression_map(
+    intervals: Sequence[Tuple[int, int]],
+    field_name: str,
+) -> List[Tuple[int, int, int]]:
+    merged_intervals = merge_axis_intervals(intervals, field_name)
+    coordinate_map: List[Tuple[int, int, int]] = []
+    next_start = 0
+    for original_start, original_end in merged_intervals:
+        coordinate_map.append((original_start, original_end, next_start))
+        next_start += original_end - original_start
+    return coordinate_map
+
+
+def merge_axis_intervals(
+    intervals: Sequence[Tuple[int, int]],
+    field_name: str,
+) -> List[Tuple[int, int]]:
+    if len(intervals) == 0:
+        raise ValueError(f"{field_name} intervals must not be empty.")
+    sorted_intervals = sorted((int(start), int(end)) for start, end in intervals)
+    merged: List[Tuple[int, int]] = []
+    for start, end in sorted_intervals:
+        if start >= end:
+            raise ValueError(f"{field_name} interval must have positive width: {(start, end)}.")
+        if len(merged) == 0:
+            merged.append((start, end))
+            continue
+        previous_start, previous_end = merged[-1]
+        if start <= previous_end:
+            merged[-1] = (previous_start, max(previous_end, end))
+            continue
+        merged.append((start, end))
+    return merged
+
+
+def compressed_axis_length(coordinate_map: Sequence[Tuple[int, int, int]], field_name: str) -> int:
+    if len(coordinate_map) == 0:
+        raise ValueError(f"{field_name} coordinate map must not be empty.")
+    original_start, original_end, transformed_start = coordinate_map[-1]
+    if original_start >= original_end:
+        raise ValueError(f"{field_name} final interval is invalid: {coordinate_map[-1]}.")
+    return transformed_start + original_end - original_start
+
+
+def transform_box_xyxy(
+    box: BoxXYXY,
+    x_map: Sequence[Tuple[int, int, int]],
+    y_map: Sequence[Tuple[int, int, int]],
+    field_name: str,
+) -> BoxXYXY:
+    return (
+        transform_axis_coordinate(box[0], x_map, f"{field_name}.left"),
+        transform_axis_coordinate(box[1], y_map, f"{field_name}.top"),
+        transform_axis_coordinate(box[2], x_map, f"{field_name}.right"),
+        transform_axis_coordinate(box[3], y_map, f"{field_name}.bottom"),
+    )
+
+
+def transform_axis_coordinate(
+    value: int,
+    coordinate_map: Sequence[Tuple[int, int, int]],
+    field_name: str,
+) -> int:
+    for original_start, original_end, transformed_start in coordinate_map:
+        if original_start <= value <= original_end:
+            return transformed_start + value - original_start
+    raise ValueError(f"{field_name} coordinate {value} is outside compression map {coordinate_map}.")
+
+
+def resize_montage_if_needed(
+    image: Image.Image,
+    transformed_boxes: Sequence[BoxXYXY],
+    montage_max_side: int,
+) -> Tuple[Image.Image, Dict[str, Any]]:
+    max_side = max(image.width, image.height)
+    if max_side <= montage_max_side:
+        return image, {"resized": False, "scale": 1.0, "boxes_before_resize": [list(box) for box in transformed_boxes]}
+    scale = montage_max_side / max_side
+    target_width = max(1, int(round(image.width * scale)))
+    target_height = max(1, int(round(image.height * scale)))
+    return image.resize((target_width, target_height)), {
+        "resized": True,
+        "scale": scale,
+        "boxes_before_resize": [list(box) for box in transformed_boxes],
+    }
+
+
+def crop_xyxy(image_pil: Image.Image, box: BoxXYXY) -> Image.Image:
+    return image_pil.crop(box)
+
+
+def image_to_base64(image_pil: Image.Image) -> str:
+    buffer = BytesIO()
+    image_pil.convert("RGB").save(buffer, format="JPEG", quality=90)
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def evidence_candidate_to_dict(candidate: EvidenceCandidate) -> Dict[str, Any]:
+    return {
+        "phrase": candidate.phrase,
+        "source_backend": candidate.source_backend,
+        "source_node_index": candidate.source_node_index,
+        "source_bbox_xywh": list(candidate.source_bbox_xywh),
+        "observation_bbox_xyxy": list(candidate.observation_bbox_xyxy),
+        "evidence_bbox_xyxy": list(candidate.evidence_bbox_xyxy),
+        "vlm_decision": candidate.vlm_decision,
+        "vlm_yes_probability": candidate.vlm_yes_probability,
+        "vlm_no_probability": candidate.vlm_no_probability,
+        "vlm_yes_logprob": candidate.vlm_yes_logprob,
+        "vlm_no_logprob": candidate.vlm_no_logprob,
+        "refinement": candidate.refinement,
+        "langsam_score": candidate.langsam_score,
+        "combined_score": candidate.combined_score,
+    }
+
+
+def deduplicate_phrases(phrases: Sequence[str]) -> List[str]:
+    deduplicated: List[str] = []
+    seen: set[str] = set()
+    for phrase in phrases:
+        clean_phrase = phrase.strip()
+        if clean_phrase == "":
+            continue
+        key = clean_phrase.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduplicated.append(clean_phrase)
+    return deduplicated
+
+
+def build_evidence_memory_question(question: str) -> str:
+    clean_question = question.strip()
+    if clean_question == "":
+        raise ValueError("Evidence memory final question must not be empty.")
+    return (
+        "The image is a compact evidence montage. It preserves the original left-right "
+        "and top-bottom order of retained evidence while removing empty gaps.\n"
+        f"{clean_question}"
+    )
