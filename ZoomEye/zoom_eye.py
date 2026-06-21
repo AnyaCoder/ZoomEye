@@ -7,9 +7,10 @@ from ZoomEye.utils import include_pronouns
 from ZoomEye.evidence_memory import (
     EvidenceMemoryConfig,
     build_evidence_memory,
+    build_evidence_memory_comparison,
     build_evidence_memory_question,
 )
-from typing import Union, Callable, List, Optional, Tuple
+from typing import Dict, Union, Callable, List, Optional, Tuple
 from PIL import Image
 from copy import deepcopy
 import os
@@ -28,6 +29,99 @@ def get_zoom_eye_response(
         image_folder: str = None,
         mode="eval",
         evidence_memory_config: Optional[EvidenceMemoryConfig] = None,
+    ):
+    image_pil, question, options, searched_nodes, searched_records = prepare_zoom_eye_search(
+        zoom_model=zoom_model,
+        annotation=annotation,
+        ic_examples=ic_examples,
+        decomposed_question_template=decomposed_question_template,
+        answering_confidence_threshold_upper=answering_confidence_threshold_upper,
+        answering_confidence_threshold_lower=answering_confidence_threshold_lower,
+        visual_cue_threshold=visual_cue_threshold,
+        pop_limit=pop_limit,
+        threshold_descrease=threshold_descrease,
+        split_num=split_num,
+        image_folder=image_folder,
+        mode=mode,
+    )
+    return answer_with_zoom_eye_context(
+        zoom_model=zoom_model,
+        annotation=annotation,
+        image_pil=image_pil,
+        question=question,
+        options=options,
+        searched_nodes=searched_nodes,
+        searched_records=searched_records,
+        evidence_memory_config=evidence_memory_config,
+    )
+
+
+def get_zoom_eye_evidence_comparison(
+        zoom_model: ZoomModel,
+        annotation,
+        ic_examples,
+        decomposed_question_template,
+        answering_confidence_threshold_upper,
+        answering_confidence_threshold_lower,
+        visual_cue_threshold,
+        pop_limit,
+        threshold_descrease,
+        evidence_memory_config: EvidenceMemoryConfig,
+        policies: List[str],
+        split_num=4,
+        image_folder: str = None,
+        mode="eval",
+    ) -> Dict[str, Tuple[int, dict]]:
+    image_pil, question, options, searched_nodes, searched_records = prepare_zoom_eye_search(
+        zoom_model=zoom_model,
+        annotation=annotation,
+        ic_examples=ic_examples,
+        decomposed_question_template=decomposed_question_template,
+        answering_confidence_threshold_upper=answering_confidence_threshold_upper,
+        answering_confidence_threshold_lower=answering_confidence_threshold_lower,
+        visual_cue_threshold=visual_cue_threshold,
+        pop_limit=pop_limit,
+        threshold_descrease=threshold_descrease,
+        split_num=split_num,
+        image_folder=image_folder,
+        mode=mode,
+    )
+    answer_type = annotation.get('answer_type', 'free_form')
+    if answer_type != "logits_match":
+        raise ValueError(f"Evidence comparison currently supports logits_match only, got {answer_type}.")
+    evidence_results = build_evidence_memory_comparison(
+        zoom_model=zoom_model,
+        image_pil=image_pil,
+        proposal_records=searched_records,
+        config=evidence_memory_config,
+        policies=policies,
+    )
+    evidence_question = build_evidence_memory_question(question)
+    outputs: Dict[str, Tuple[int, dict]] = {}
+    for policy, evidence_result in evidence_results.items():
+        if evidence_result.image is None:
+            outputs[policy] = (-1, evidence_result.summary)
+        else:
+            outputs[policy] = (
+                zoom_model.multiple_choices_inference_on_image(evidence_result.image, evidence_question, options),
+                evidence_result.summary,
+            )
+    return outputs
+
+
+def prepare_zoom_eye_search(
+        zoom_model: ZoomModel,
+        annotation,
+        ic_examples,
+        decomposed_question_template,
+        answering_confidence_threshold_upper,
+        answering_confidence_threshold_lower,
+        visual_cue_threshold,
+        pop_limit,
+        threshold_descrease,
+        split_num=4,
+        image_folder: str = None,
+        mode="eval",
     ):
     input_image = annotation['input_image']
     if image_folder is not None:
@@ -127,6 +221,19 @@ def get_zoom_eye_response(
                         print("confidence:", candidate.fast_confidence)
 
     annotation['searched_bbox'] = [node.state.bbox for node in searched_nodes]
+    return image_pil, question, options, searched_nodes, searched_records
+
+
+def answer_with_zoom_eye_context(
+        zoom_model: ZoomModel,
+        annotation,
+        image_pil,
+        question,
+        options,
+        searched_nodes,
+        searched_records,
+        evidence_memory_config: Optional[EvidenceMemoryConfig],
+    ):
     answer_type = annotation.get('answer_type', 'free_form')
     if evidence_memory_config is not None:
         evidence_result = build_evidence_memory(
@@ -138,7 +245,14 @@ def get_zoom_eye_response(
         annotation['evidence_memory'] = evidence_result.summary
         evidence_question = build_evidence_memory_question(question)
         if answer_type == "logits_match":
+            if evidence_result.image is None:
+                return -1
             return zoom_model.multiple_choices_inference_on_image(evidence_result.image, evidence_question, options)
+        if evidence_result.image is None:
+            raise ValueError(
+                "Evidence memory selected no candidates for non-logits answer type: "
+                f"answer_type={answer_type}, summary={evidence_result.summary}"
+            )
         if answer_type == "free_form":
             return zoom_model.free_form_using_image(evidence_result.image, evidence_question)
         if answer_type == "option_list":

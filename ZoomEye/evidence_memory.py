@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 import json
 import math
@@ -16,7 +16,9 @@ from ZoomEye.tree import Node
 
 BoxXYWH = Tuple[int, int, int, int]
 BoxXYXY = Tuple[int, int, int, int]
-RefinementKind = Literal["langsam_top1", "observation_fallback"]
+EvidencePolicy = Literal["discard", "retain", "rerank"]
+RefinementKind = Literal["langsam_top1", "observation_retention"]
+VLMDecision = Literal["yes", "no"]
 
 
 @dataclass(frozen=True)
@@ -29,10 +31,12 @@ class LangSAMConfig:
 @dataclass(frozen=True)
 class EvidenceMemoryConfig:
     langsam: LangSAMConfig
+    policy: EvidencePolicy
     top_k_per_phrase: int
     context_pixels: int
     context_max_scale: float
     montage_max_side: int
+    low_langsam_score_threshold: float
 
 
 @dataclass(frozen=True)
@@ -61,20 +65,24 @@ class EvidenceCandidate:
     source_bbox_xywh: BoxXYWH
     observation_bbox_xyxy: BoxXYXY
     evidence_bbox_xyxy: BoxXYXY
-    vlm_decision: Literal["yes"]
+    vlm_decision: VLMDecision
     vlm_yes_probability: float
     vlm_no_probability: float
     vlm_yes_logprob: float
     vlm_no_logprob: float
-    refinement: RefinementKind
+    refinement: Optional[RefinementKind]
+    langsam_has_box: bool
+    langsam_box_count: int
     langsam_score: Optional[float]
+    tool_disagreement_tags: Tuple[str, ...]
     combined_score: float
 
 
 @dataclass(frozen=True)
 class EvidenceMemoryResult:
-    image: Image.Image
+    image: Optional[Image.Image]
     selected_candidates: Tuple[EvidenceCandidate, ...]
+    reviewed_candidates: Tuple[EvidenceCandidate, ...]
     summary: Dict[str, Any]
 
 
@@ -84,54 +92,104 @@ def build_evidence_memory(
     proposal_records: Sequence[Tuple[str, Node]],
     config: EvidenceMemoryConfig,
 ) -> EvidenceMemoryResult:
+    proposals, reviewed_candidates = review_evidence_candidates(
+        zoom_model,
+        image_pil,
+        proposal_records,
+        config,
+    )
+    return build_evidence_memory_from_reviews(
+        image_pil,
+        proposals,
+        reviewed_candidates,
+        config,
+    )
+
+
+def build_evidence_memory_comparison(
+    zoom_model: Any,
+    image_pil: Image.Image,
+    proposal_records: Sequence[Tuple[str, Node]],
+    config: EvidenceMemoryConfig,
+    policies: Sequence[EvidencePolicy],
+) -> Dict[str, EvidenceMemoryResult]:
+    proposals, reviewed_candidates = review_evidence_candidates(
+        zoom_model,
+        image_pil,
+        proposal_records,
+        config,
+    )
+    results: Dict[str, EvidenceMemoryResult] = {}
+    for policy in policies:
+        policy_config = replace(config, policy=policy)
+        results[policy] = build_evidence_memory_from_reviews(
+            image_pil,
+            proposals,
+            reviewed_candidates,
+            policy_config,
+        )
+    return results
+
+
+def review_evidence_candidates(
+    zoom_model: Any,
+    image_pil: Image.Image,
+    proposal_records: Sequence[Tuple[str, Node]],
+    config: EvidenceMemoryConfig,
+) -> Tuple[List[EvidenceProposal], List[EvidenceCandidate]]:
     validate_evidence_memory_config(config)
     proposals = build_evidence_proposals(zoom_model, image_pil, proposal_records)
     if len(proposals) == 0:
-        raise ValueError("Evidence memory requires at least one ZoomEye proposal window.")
+        return proposals, []
 
-    accepted_candidates: List[EvidenceCandidate] = []
-    rejected_count = 0
-    fallback_count = 0
-    langsam_refined_count = 0
-
+    reviewed_candidates: List[EvidenceCandidate] = []
     for proposal in proposals:
-        candidate = judge_and_refine_proposal(zoom_model, image_pil, proposal, config)
-        if candidate is None:
-            rejected_count += 1
-            continue
-        accepted_candidates.append(candidate)
-        if candidate.refinement == "observation_fallback":
-            fallback_count += 1
-        if candidate.refinement == "langsam_top1":
-            langsam_refined_count += 1
+        candidate = review_proposal_evidence(zoom_model, image_pil, proposal, config)
+        reviewed_candidates.append(candidate)
+    return proposals, reviewed_candidates
 
-    selected_candidates = select_top_k_candidates(accepted_candidates, config.top_k_per_phrase)
-    if len(selected_candidates) == 0:
-        raise ValueError(
-            "Evidence memory retained no VLM-positive candidates: "
-            f"proposal_count={len(proposals)}, rejected_count={rejected_count}"
+
+def build_evidence_memory_from_reviews(
+    image_pil: Image.Image,
+    proposals: Sequence[EvidenceProposal],
+    reviewed_candidates: Sequence[EvidenceCandidate],
+    config: EvidenceMemoryConfig,
+) -> EvidenceMemoryResult:
+    validate_evidence_memory_config(config)
+    policy_candidates = filter_candidates_by_policy(reviewed_candidates, config.policy)
+    selected_candidates = select_top_k_candidates(policy_candidates, config.top_k_per_phrase)
+    montage_image: Optional[Image.Image] = None
+    montage_summary: Optional[Dict[str, Any]] = None
+    if len(selected_candidates) > 0:
+        montage_image, montage_summary = build_relation_preserving_montage(
+            image_pil,
+            selected_candidates,
+            config.montage_max_side,
         )
 
-    montage_image, montage_summary = build_relation_preserving_montage(
-        image_pil,
-        selected_candidates,
-        config.montage_max_side,
-    )
     summary: Dict[str, Any] = {
+        "policy": config.policy,
+        "empty_selection": len(selected_candidates) == 0,
+        "empty_reason": build_empty_selection_reason(proposals, reviewed_candidates, selected_candidates),
         "proposal_count": len(proposals),
-        "accepted_count": len(accepted_candidates),
+        "reviewed_count": len(reviewed_candidates),
         "selected_count": len(selected_candidates),
-        "rejected_count": rejected_count,
-        "langsam_refined_count": langsam_refined_count,
-        "observation_fallback_count": fallback_count,
+        "vlm_yes_count": count_vlm_decisions(reviewed_candidates, "yes"),
+        "vlm_no_count": count_vlm_decisions(reviewed_candidates, "no"),
+        "langsam_refined_count": count_refinements(reviewed_candidates, "langsam_top1"),
+        "observation_retention_count": count_refinements(reviewed_candidates, "observation_retention"),
+        "disagreement_counts": count_disagreement_tags(reviewed_candidates),
+        "low_langsam_score_threshold": config.low_langsam_score_threshold,
         "top_k_per_phrase": config.top_k_per_phrase,
         "target_phrases": deduplicate_phrases([proposal.phrase for proposal in proposals]),
+        "reviewed_candidates": [evidence_candidate_to_dict(candidate) for candidate in reviewed_candidates],
         "selected_candidates": [evidence_candidate_to_dict(candidate) for candidate in selected_candidates],
         "montage": montage_summary,
     }
     return EvidenceMemoryResult(
         image=montage_image,
         selected_candidates=tuple(selected_candidates),
+        reviewed_candidates=tuple(reviewed_candidates),
         summary=summary,
     )
 
@@ -139,6 +197,8 @@ def build_evidence_memory(
 def validate_evidence_memory_config(config: EvidenceMemoryConfig) -> None:
     if len(config.langsam.endpoints) == 0:
         raise ValueError("Evidence memory requires at least one LangSAM endpoint.")
+    if config.policy not in {"discard", "retain", "rerank"}:
+        raise ValueError(f"Evidence policy must be discard, retain, or rerank, got {config.policy}.")
     if config.langsam.timeout <= 0:
         raise ValueError(f"LangSAM timeout must be positive, got {config.langsam.timeout}.")
     if config.langsam.max_retries < 1:
@@ -151,6 +211,11 @@ def validate_evidence_memory_config(config: EvidenceMemoryConfig) -> None:
         raise ValueError(f"context_max_scale must be >= 1.0, got {config.context_max_scale}.")
     if config.montage_max_side < 1:
         raise ValueError(f"montage_max_side must be >= 1, got {config.montage_max_side}.")
+    if config.low_langsam_score_threshold < 0.0 or config.low_langsam_score_threshold > 1.0:
+        raise ValueError(
+            "low_langsam_score_threshold must be in [0, 1], "
+            f"got {config.low_langsam_score_threshold}."
+        )
 
 
 def build_evidence_proposals(
@@ -183,12 +248,12 @@ def build_evidence_proposals(
     return proposals
 
 
-def judge_and_refine_proposal(
+def review_proposal_evidence(
     zoom_model: Any,
     image_pil: Image.Image,
     proposal: EvidenceProposal,
     config: EvidenceMemoryConfig,
-) -> Optional[EvidenceCandidate]:
+) -> EvidenceCandidate:
     score_method = getattr(zoom_model, "score_yes_no_image", None)
     if score_method is None:
         raise TypeError(
@@ -200,56 +265,69 @@ def judge_and_refine_proposal(
     containment_prompt = build_containment_prompt(proposal.phrase)
     distribution = score_method(observation_crop, containment_prompt)
     decision = str(distribution["decision"]).strip().lower()
-    if decision == "no":
-        return None
-    if decision != "yes":
+    if decision not in {"yes", "no"}:
         raise ValueError(
             "Containment decision must be yes or no: "
             f"phrase={proposal.phrase}, decision={distribution.get('decision')}, distribution={distribution}"
         )
 
     langsam_top1 = request_langsam_top1(observation_crop, proposal.phrase, config.langsam)
-    if langsam_top1 is None:
-        return build_evidence_candidate(
-            proposal,
+    refinement: Optional[RefinementKind] = "observation_retention"
+    evidence_box = proposal.observation_bbox_xyxy
+    langsam_score: Optional[float] = None
+    langsam_box_count = 0
+    if langsam_top1 is not None:
+        global_langsam_box = translate_local_box_to_global(
+            langsam_top1.local_bbox_xyxy,
             proposal.observation_bbox_xyxy,
-            "observation_fallback",
-            None,
-            distribution,
+            image_pil.size,
+            "langsam_top1.global_bbox",
         )
+        evidence_box = expand_box_context(
+            global_langsam_box,
+            image_pil.size,
+            config.context_pixels,
+            config.context_max_scale,
+            "langsam_top1.context_bbox",
+        )
+        refinement = "langsam_top1"
+        langsam_score = langsam_top1.score
+        langsam_box_count = langsam_top1.box_count
 
-    global_langsam_box = translate_local_box_to_global(
-        langsam_top1.local_bbox_xyxy,
-        proposal.observation_bbox_xyxy,
-        image_pil.size,
-        "langsam_top1.global_bbox",
-    )
-    evidence_box = expand_box_context(
-        global_langsam_box,
-        image_pil.size,
-        config.context_pixels,
-        config.context_max_scale,
-        "langsam_top1.context_bbox",
-    )
     return build_evidence_candidate(
         proposal,
         evidence_box,
-        "langsam_top1",
-        langsam_top1.score,
+        decision,
+        refinement,
+        langsam_top1 is not None,
+        langsam_box_count,
+        langsam_score,
         distribution,
+        config.low_langsam_score_threshold,
     )
 
 
 def build_evidence_candidate(
     proposal: EvidenceProposal,
     evidence_bbox_xyxy: BoxXYXY,
-    refinement: RefinementKind,
+    vlm_decision: str,
+    refinement: Optional[RefinementKind],
+    langsam_has_box: bool,
+    langsam_box_count: int,
     langsam_score: Optional[float],
     distribution: Dict[str, Any],
+    low_langsam_score_threshold: float,
 ) -> EvidenceCandidate:
+    decision = normalize_vlm_decision(vlm_decision)
     yes_probability = float(distribution["yes_probability"])
     no_probability = float(distribution["no_probability"])
-    combined_score = compute_combined_score(yes_probability, langsam_score)
+    disagreement_tags = build_tool_disagreement_tags(
+        decision,
+        langsam_has_box,
+        langsam_score,
+        low_langsam_score_threshold,
+    )
+    combined_score = compute_combined_score(decision, yes_probability, langsam_score)
     return EvidenceCandidate(
         phrase=proposal.phrase,
         source_backend="zoomeye",
@@ -257,21 +335,61 @@ def build_evidence_candidate(
         source_bbox_xywh=proposal.source_bbox_xywh,
         observation_bbox_xyxy=proposal.observation_bbox_xyxy,
         evidence_bbox_xyxy=evidence_bbox_xyxy,
-        vlm_decision="yes",
+        vlm_decision=decision,
         vlm_yes_probability=yes_probability,
         vlm_no_probability=no_probability,
         vlm_yes_logprob=float(distribution["yes_logprob"]),
         vlm_no_logprob=float(distribution["no_logprob"]),
         refinement=refinement,
+        langsam_has_box=langsam_has_box,
+        langsam_box_count=langsam_box_count,
         langsam_score=langsam_score,
+        tool_disagreement_tags=disagreement_tags,
         combined_score=combined_score,
     )
 
 
-def compute_combined_score(yes_probability: float, langsam_score: Optional[float]) -> float:
+def normalize_vlm_decision(vlm_decision: str) -> VLMDecision:
+    clean_decision = vlm_decision.strip().lower()
+    if clean_decision == "yes":
+        return "yes"
+    if clean_decision == "no":
+        return "no"
+    raise ValueError(f"VLM decision must be yes or no, got {vlm_decision}.")
+
+
+def build_tool_disagreement_tags(
+    vlm_decision: VLMDecision,
+    langsam_has_box: bool,
+    langsam_score: Optional[float],
+    low_langsam_score_threshold: float,
+) -> Tuple[str, ...]:
+    tags: List[str] = []
+    if vlm_decision == "yes" and not langsam_has_box:
+        tags.append("vlm_yes_langsam_empty")
+    if vlm_decision == "no" and langsam_has_box:
+        tags.append("vlm_no_langsam_box")
+    if (
+        vlm_decision == "yes"
+        and langsam_has_box
+        and langsam_score is not None
+        and langsam_score < low_langsam_score_threshold
+    ):
+        tags.append("vlm_yes_low_langsam_score")
+    if len(tags) == 0:
+        tags.append("agreement_or_unflagged")
+    return tuple(tags)
+
+
+def compute_combined_score(
+    vlm_decision: VLMDecision,
+    yes_probability: float,
+    langsam_score: Optional[float],
+) -> float:
     bounded_yes_probability = min(max(yes_probability, 0.0), 1.0)
     proposal_score = 0.5 if langsam_score is None else min(max(langsam_score, 0.0), 1.0)
-    return 0.5 * bounded_yes_probability + 0.5 * proposal_score
+    decision_weight = 1.0 if vlm_decision == "yes" else 0.25
+    return decision_weight * (0.5 * bounded_yes_probability + 0.5 * proposal_score)
 
 
 def build_containment_prompt(phrase: str) -> str:
@@ -539,6 +657,71 @@ def select_top_k_candidates(
     return selected_candidates
 
 
+def filter_candidates_by_policy(
+    candidates: Sequence[EvidenceCandidate],
+    policy: EvidencePolicy,
+) -> List[EvidenceCandidate]:
+    if policy == "discard":
+        return [
+            candidate
+            for candidate in candidates
+            if candidate.vlm_decision == "yes" and candidate.langsam_has_box
+        ]
+    if policy == "retain":
+        return [candidate for candidate in candidates if candidate.vlm_decision == "yes"]
+    if policy == "rerank":
+        return [
+            candidate
+            for candidate in candidates
+            if candidate.vlm_decision == "yes"
+            or "vlm_no_langsam_box" in candidate.tool_disagreement_tags
+        ]
+    raise ValueError(f"Unknown evidence policy: {policy}.")
+
+
+def build_empty_selection_reason(
+    proposals: Sequence[EvidenceProposal],
+    reviewed_candidates: Sequence[EvidenceCandidate],
+    selected_candidates: Sequence[EvidenceCandidate],
+) -> Optional[str]:
+    if len(selected_candidates) > 0:
+        return None
+    if len(proposals) == 0:
+        return "no_proposals"
+    if len(reviewed_candidates) == 0:
+        return "no_reviewed_candidates"
+    return "policy_filtered_all_candidates"
+
+
+def count_vlm_decisions(
+    candidates: Sequence[EvidenceCandidate],
+    decision: VLMDecision,
+) -> int:
+    return sum(1 for candidate in candidates if candidate.vlm_decision == decision)
+
+
+def count_refinements(
+    candidates: Sequence[EvidenceCandidate],
+    refinement: RefinementKind,
+) -> int:
+    return sum(1 for candidate in candidates if candidate.refinement == refinement)
+
+
+def count_disagreement_tags(candidates: Sequence[EvidenceCandidate]) -> Dict[str, int]:
+    counts: Dict[str, int] = {
+        "vlm_yes_langsam_empty": 0,
+        "vlm_no_langsam_box": 0,
+        "vlm_yes_low_langsam_score": 0,
+        "agreement_or_unflagged": 0,
+    }
+    for candidate in candidates:
+        for tag in candidate.tool_disagreement_tags:
+            if tag not in counts:
+                counts[tag] = 0
+            counts[tag] += 1
+    return counts
+
+
 def build_relation_preserving_montage(
     image_pil: Image.Image,
     candidates: Sequence[EvidenceCandidate],
@@ -685,7 +868,10 @@ def evidence_candidate_to_dict(candidate: EvidenceCandidate) -> Dict[str, Any]:
         "vlm_yes_logprob": candidate.vlm_yes_logprob,
         "vlm_no_logprob": candidate.vlm_no_logprob,
         "refinement": candidate.refinement,
+        "langsam_has_box": candidate.langsam_has_box,
+        "langsam_box_count": candidate.langsam_box_count,
         "langsam_score": candidate.langsam_score,
+        "tool_disagreement_tags": list(candidate.tool_disagreement_tags),
         "combined_score": candidate.combined_score,
     }
 
