@@ -9,10 +9,11 @@ import warnings
 warnings.filterwarnings("ignore")
 import torch
 from tqdm import tqdm
+from ZoomEye.zoom_eye import get_zoom_eye_response, get_direct_response
 from ZoomEye.zoom_model import ZoomModelGlobalLocal, ZoomModelLocal
 from ZoomEye.zoom_model_internvl import ZoomModelInternvl
 from ZoomEye.zoom_model_qwenvl import ZoomModelQwenVL
-from ZoomEye.zoom_eye import get_zoom_eye_response, get_direct_response
+from ZoomEye.zoom_model_remote import RemoteQwenVLZoomModel
 
 def get_chunk(lst, n, k):
     subarrays = [[] for _ in range(n)]
@@ -23,6 +24,71 @@ def get_chunk(lst, n, k):
 def get_basename(path):
     return os.path.basename(path)
 
+def pop_limit_func(max_depth):
+    return max_depth * 3
+
+def build_zoom_model(args):
+    model_path = args.model_path
+    if model_path.startswith("remote"):
+        zoom_model = RemoteQwenVLZoomModel(
+            api_base=args.openai_api_base,
+            model_name=args.openai_model,
+            timeout=args.openai_timeout,
+            max_retries=args.openai_max_retries,
+            patch_scale=1.2,
+            bias_value=0.6,
+            input_size=args.remote_input_size,
+        )
+        search_kwargs = {
+            "pop_limit": pop_limit_func,
+            "threshold_descrease": [0.05, 0.1, 0.2],
+            "answering_confidence_threshold_lower": 0,
+            "answering_confidence_threshold_upper": 0.95,
+            "visual_cue_threshold": 0.6,
+        }
+        return zoom_model, search_kwargs
+
+    config_path = os.path.join(model_path, "config.json")
+    config = json.load(open(config_path, "r"))
+    
+    if "llava" in model_path.lower():
+        if "anyres" in config['image_aspect_ratio']:
+            zoom_model = ZoomModelGlobalLocal(model_path=model_path, conv_type="qwen_1_5", patch_scale=1.2, bias_value=0.6)
+        else:
+            zoom_model = ZoomModelLocal(model_path=model_path, conv_type="v1", patch_scale=None, bias_value=0.2)
+        search_kwargs = {
+            "pop_limit": pop_limit_func,
+            "threshold_descrease": [0.1, 0.1, 0.2],
+            "answering_confidence_threshold_lower": 0,
+            "answering_confidence_threshold_upper": 0.6,
+            "visual_cue_threshold": 0.6,
+        }
+    elif "internvl" in model_path.lower():
+        zoom_model = ZoomModelInternvl(model_path=model_path, device="cuda:0", torch_dtype=torch.bfloat16, patch_scale=1.2)
+        search_kwargs = {
+            "pop_limit": pop_limit_func,
+            "threshold_descrease": [0.1, 0.1, 0.2],
+            "answering_confidence_threshold_lower": -0.2,
+            "answering_confidence_threshold_upper": 0.2,
+            "visual_cue_threshold": 0.6,
+        }
+    elif "qwen" in model_path.lower():
+        if "32b" in model_path.lower():
+            kwargs = {"load_in_8bit": True}
+        else:
+            kwargs = {}
+        zoom_model = ZoomModelQwenVL(model_path=model_path, device="cuda:0", torch_dtype=torch.bfloat16, patch_scale=1.2, **kwargs)
+        search_kwargs = {
+            "pop_limit": pop_limit_func,
+            "threshold_descrease": [0.05, 0.1, 0.2],
+            "answering_confidence_threshold_lower": 0,
+            "answering_confidence_threshold_upper": 0.95,
+            "visual_cue_threshold": 0.6,
+        }
+    else:
+        raise ValueError(f"Model {model_path} not supported")
+    return zoom_model, search_kwargs
+
 if __name__ == "__main__":
     
     parser = argparse.ArgumentParser()
@@ -31,6 +97,11 @@ if __name__ == "__main__":
     parser.add_argument("--answers-file", type=str, default=None)
     parser.add_argument("--split-num", type=int, default=4)
     parser.add_argument("--model-path", type=str, default="/training/shz/project/ZoomEye/ckpt/InternVL2_5-8B")
+    parser.add_argument("--openai-api-base", type=str, default="http://10.126.62.90:8003/v1")
+    parser.add_argument("--openai-model", type=str, default="Qwen/Qwen2.5-VL-7B-Instruct")
+    parser.add_argument("--openai-timeout", type=float, default=120.0)
+    parser.add_argument("--openai-max-retries", type=int, default=3)
+    parser.add_argument("--remote-input-size", type=int, default=448)
     parser.add_argument("--annotation_path", type=str, default="/training/shz/project/ZoomEye/zoom_eye_data")
     parser.add_argument("--benchmark",  type=str, choices=["vstar", "hr-bench_4k", "hr-bench_8k", "mme-realworld"], default="vstar")
     parser.add_argument("--direct-answer", action="store_true")
@@ -48,52 +119,12 @@ if __name__ == "__main__":
         answer_tag = "zoom_eye" if not args.direct_answer else "direct_answer"
         args.answers_file = os.path.join(answers_dir, f"{answer_tag}.jsonl")
         print(args.answers_file)
-
-    config_path = os.path.join(model_path, "config.json")
-    config = json.load(open(config_path, "r"))
-    
-    if "llava" in model_path.lower():
-        if "anyres" in config['image_aspect_ratio']:
-            zoom_model = ZoomModelGlobalLocal(model_path=model_path, conv_type="qwen_1_5", patch_scale=1.2, bias_value=0.6)
-        else:
-            zoom_model = ZoomModelLocal(model_path=model_path, conv_type="v1", patch_scale=None, bias_value=0.2)
-        def pop_limit_func(max_depth):
-            return max_depth * 3
-        search_kwargs = {
-            "pop_limit": pop_limit_func,
-            "threshold_descrease": [0.1, 0.1, 0.2],
-            "answering_confidence_threshold_lower": 0,
-            "answering_confidence_threshold_upper": 0.6,
-            "visual_cue_threshold": 0.6,
-        }
-    elif "internvl" in model_path.lower():
-        zoom_model = ZoomModelInternvl(model_path=model_path, device="cuda:0", torch_dtype=torch.bfloat16, patch_scale=1.2)
-        def pop_limit_func(max_depth):
-            return max_depth * 3
-        search_kwargs = {
-            "pop_limit": pop_limit_func,
-            "threshold_descrease": [0.1, 0.1, 0.2],
-            "answering_confidence_threshold_lower": -0.2,
-            "answering_confidence_threshold_upper": 0.2,
-            "visual_cue_threshold": 0.6,
-        }
-    elif "qwen" in model_path.lower():
-        if "32b" in model_path.lower():
-            kwargs = {"load_in_8bit": True}
-        else:
-            kwargs = {}
-        zoom_model = ZoomModelQwenVL(model_path=model_path, device="cuda:0", torch_dtype=torch.bfloat16, patch_scale=1.2, **kwargs)
-        def pop_limit_func(max_depth):
-            return max_depth * 3
-        search_kwargs = {
-            "pop_limit": pop_limit_func,
-            "threshold_descrease": [0.05, 0.1, 0.2],
-            "answering_confidence_threshold_lower": 0,
-            "answering_confidence_threshold_upper": 0.95,
-            "visual_cue_threshold": 0.6,
-        }
     else:
-        raise ValueError(f"Model {model_path} not supported")
+        answers_dir = os.path.dirname(args.answers_file)
+        if answers_dir:
+            os.makedirs(answers_dir, exist_ok=True)
+
+    zoom_model, search_kwargs = build_zoom_model(args)
     
     print(search_kwargs)
 
@@ -122,5 +153,5 @@ if __name__ == "__main__":
             )
         annotation['output'] = response
         results_file.write(json.dumps(annotation) + "\n")
+        results_file.flush()
     results_file.close()
-
